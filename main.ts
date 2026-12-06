@@ -384,9 +384,12 @@ function dfs1(depth, tw, fl, sl, prevFace, maxD1, totalD, startCp, startEp) {
 
 // One probe: find any solution of length <= maxD for the view cube. Phase-1
 // depth is iterated from its lower bound up to 13, so short phase-1 prefixes
-// (leaving room for phase 2) are tried first. Returns move numbers (in the
-// view's frame) or null. Deterministic for a fixed budget.
-function probe(viewCube, maxD, budget) {
+// (leaving room for phase 2) are tried first. d1Cap optionally caps the
+// phase-1 depth: d1=12 costs ~5M nodes per probe, so improvement probes
+// usually cap it at 11 and only spend on 12 where it pays. Returns move
+// numbers (in the view's frame) or null. Deterministic for a fixed budget.
+let lastProbeNodes = 0;
+function probe(viewCube, maxD, budget, d1Cap) {
   nodeCount = 0;
   nodeBudget = budget;
   probeSolution = null;
@@ -398,7 +401,7 @@ function probe(viewCube, maxD, budget) {
   if (h2 > h1) h1 = h2;
   const h3 = FLSL_PR[fl0 * 495 + sl0];
   if (h3 > h1) h1 = h3;
-  const d1max = Math.min(13, maxD);
+  const d1max = Math.min(d1Cap === undefined ? 13 : d1Cap, maxD);
   try {
     for (let d1 = h1; d1 <= d1max; d1++) {
       if (probeSolution) break;
@@ -407,6 +410,7 @@ function probe(viewCube, maxD, budget) {
   } catch (e) {
     if (e !== ABORT) throw e;
   }
+  lastProbeNodes = nodeCount;
   return probeSolution;
 }
 
@@ -510,8 +514,8 @@ function solveCube(facelets) {
   if (!cube) return [];
   const views = buildViews(facelets, cube);
   let best = null;
-  const tryProbe = (view, D, budget) => {
-    const sol = probe(view.cube, D, budget);
+  const tryProbe = (view, D, budget, d1Cap) => {
+    const sol = probe(view.cube, D, budget, d1Cap);
     if (sol) {
       const moves = view.mapBack(Array.from(sol));
       if (verifySolution(cube, moves) && (!best || moves.length < best.length)) best = moves;
@@ -520,19 +524,45 @@ function solveCube(facelets) {
   // Pass 1: depth-20 probes across views until a good baseline exists.
   // 19 moves is close to the two-phase optimum for these cubes, so stop
   // once it is reached instead of paying for the remaining hard views.
-  for (const v of views) {
+  // viewCost records each view's pass-1 node cost (Infinity if unprobed)
+  // so pass 2 can try the cheapest views first.
+  const viewCost = new Array(views.length).fill(Infinity);
+  for (let vi = 0; vi < views.length; vi++) {
+    const v = views[vi];
     if (best && best.length <= 19) break;
     tryProbe(v, 20, BUDGET_D20);
+    viewCost[vi] = lastProbeNodes;
   }
-  // Pass 2: improvement probes at shorter depths (first 3 views only).
-  // Measured: D=18 does pay off (i008/i010 reach 18 through it), D=17 never
-  // does, so the ladder stops at 18. A 20 is chased to 19, a 19 to 18.
+  // Pass 2: improvement probes at shorter depths, down to D=16. Two tiers:
+  // Tier A caps phase-1 depth at 11 (cheap, ~0.7M nodes per probe) across
+  // all views, cheapest first. Tier B allows d1=12 on the primary axis
+  // view first (it holds the known d1=12 18/19s) plus the 2 cheapest
+  // others; after a success, later depths try the primary view only.
+  // A tier that fails completely at depth D cannot succeed at any deeper
+  // depth (same phase-1 trees, smaller phase-2 allowance), so it dies
+  // instead of re-paying the expensive d1=12 tree per level.
   if (best) {
-    for (let D = Math.min(best.length - 1, 19); D >= 18; D--) {
+    const order = views.map((_, i) => i).sort((a, b) => viewCost[a] - viewCost[b]);
+    let tierAAlive = true, tierBAlive = true, tierBFirst = true;
+    for (let D = Math.min(best.length - 1, 19); D >= 16; D--) {
       if (best.length <= D) continue;
-      for (let i = 0; i < Math.min(3, views.length); i++) {
-        if (best.length <= D) break;
-        tryProbe(views[i], D, BUDGET_LOW);
+      if (tierAAlive) {
+        for (const vi of order) {
+          if (best.length <= D) break;
+          tryProbe(views[vi], D, BUDGET_LOW, 11);
+        }
+        if (best.length > D) tierAAlive = false;
+      }
+      if (best.length > D && tierBAlive) {
+        const bViews = tierBFirst
+          ? [0, ...order.filter((vi) => vi !== 0).slice(0, 2)]
+          : [0];
+        tierBFirst = false;
+        for (const vi of bViews) {
+          if (best.length <= D) break;
+          tryProbe(views[vi], D, BUDGET_LOW, 12);
+        }
+        if (best.length > D) tierBAlive = false;
       }
     }
   }
